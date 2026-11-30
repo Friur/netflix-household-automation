@@ -7,7 +7,9 @@ import { logger } from './logger.js';
 
 const STORAGE_STATE_PATH = path.join(process.cwd(), 'tmp', 'storageState.json');
 
-const CONFIRM_BUTTON = "button[data-uia='set-primary-location-action']";
+// Suporta o botão novo (nov/2026) e o antigo como fallback.
+const CONFIRM_BUTTON =
+  "button[data-uia='update-household-confirm-cta'], button[data-uia='set-primary-location-action']";
 const SUCCESS_MARKER = 'div[data-uia="upl-success"]';
 
 /** Quantas execuções um mesmo processo Chromium atende antes de ser reciclado. */
@@ -69,7 +71,15 @@ async function clickUntilConfirmed(page: Page): Promise<void> {
         document.querySelector<HTMLButtonElement>(selector)?.click();
       }, CONFIRM_BUTTON);
 
-      await page.locator(SUCCESS_MARKER).waitFor({ state: 'attached', timeout: 1_000 });
+      // Sucesso: ou aparece o marcador legado (upl-success), ou o botão de
+      // confirmação some da página após o clique (fluxo novo da Netflix).
+      await page.waitForFunction(
+        ({ successSel, btnSel }) =>
+          document.querySelector(successSel) !== null ||
+          document.querySelector(btnSel) === null,
+        { successSel: SUCCESS_MARKER, btnSel: CONFIRM_BUTTON },
+        { timeout: 1_000 },
+      );
       return;
     } catch (cause) {
       lastCause = cause;

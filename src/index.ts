@@ -188,7 +188,8 @@ async function processEmail({ mail }: QueueItem, targetSubjects: string[]): Prom
   }
 
   try {
-    const url = new URL(target).toString();
+    // Links extraídos do HTML podem vir com entidades codificadas (ex.: &amp;).
+    const url = new URL(target.replace(/&amp;/g, '&')).toString();
     logger.info(`Link da Netflix encontrado: ${url}`);
 
     if (DRY_RUN) {

@@ -17,12 +17,12 @@ services:
     env_file:
       - .env
     # Sem isto o driver json-file cresce sem limite e, num host que fica meses
-    # de pé (VM 24/7), acaba enchendo o disco.
+    # de pé (VM 24/7), acaba enchendo o disco. Máximo de 3 arquivos de 2 MB (6 MB).
     logging:
       driver: json-file
       options:
-        max-size: "10m"
-        max-file: "5"
+        max-size: "2m"
+        max-file: "3"
     # Verifica se o processo ainda está de pé. Com network_mode: host não há
     # porta HTTP para sondar, então usamos o próprio processo Node como sinal
     # de vida: se o PID 1 existir, o container está acordado.
