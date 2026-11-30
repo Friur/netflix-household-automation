@@ -95,7 +95,28 @@ async function clickUntilConfirmed(page: Page): Promise<void> {
   );
 }
 
+const CONFIRMATION_HOSTS = new Set(['netflix.com', 'www.netflix.com', 'account.netflix.com']);
+const CONFIRMATION_PATH = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:account\/)?update-primary-location\/?$/i;
+
+export function parseConfirmationUrl(value: string): URL | undefined {
+  const url = URL.canParse(value) ? new URL(value) : undefined;
+  if (
+    url?.protocol === 'https:' &&
+    !url.port &&
+    !url.username &&
+    !url.password &&
+    CONFIRMATION_HOSTS.has(url.hostname) &&
+    CONFIRMATION_PATH.test(url.pathname)
+  ) {
+    return url;
+  }
+  return undefined;
+}
+
 export default async function playwrightAutomation(url: string): Promise<void> {
+  const confirmationUrl = parseConfirmationUrl(url);
+  if (!confirmationUrl) throw new HouseholdUpdateError('URL de confirmação inválida');
+
   if (runsSinceLaunch >= MAX_RUNS_PER_BROWSER) {
     logger.info(`Reciclando o navegador após ${runsSinceLaunch} execuções`);
     await closeBrowser();
@@ -109,20 +130,26 @@ export default async function playwrightAutomation(url: string): Promise<void> {
     .catch(() => false);
   const context = await browser.newContext({
     storageState: storageStateExists ? STORAGE_STATE_PATH : undefined,
+    serviceWorkers: 'block',
   });
 
   try {
-    // Imagens, fontes e mídia não influenciam o botão e só custam banda.
-    await context.route('**/*', (route) => {
-      const type = route.request().resourceType();
-      if (type === 'image' || type === 'font' || type === 'media') {
-        return route.abort();
-      }
-      return route.continue();
+    const page = await context.newPage();
+    const cdp = await context.newCDPSession(page);
+    cdp.on('Fetch.requestPaused', ({ requestId, request, resourceType }) => {
+      const command = resourceType === 'Document' && parseConfirmationUrl(request.url)
+        ? cdp.send('Fetch.continueRequest', { requestId })
+        : cdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+      void command.catch(() => page.close().catch(() => {}));
+    });
+    // CDP pauses each redirect destination before sending the request.
+    await cdp.send('Fetch.enable', {
+      patterns: (['Document', 'Image', 'Font', 'Media'] as const).map((resourceType) => ({
+        resourceType,
+      })),
     });
 
-    const page = await context.newPage();
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+    await page.goto(confirmationUrl.href, { waitUntil: 'domcontentloaded', timeout: 15_000 });
     await page.locator(CONFIRM_BUTTON).waitFor({ state: 'visible', timeout: 5_000 });
 
     await clickUntilConfirmed(page);

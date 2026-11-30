@@ -74,6 +74,7 @@ docker compose logs -f
 - **IMAP_USER**: Your IMAP Username
 - **IMAP_PASSWORD**: Your IMAP Password — **an App Password if you have 2FA enabled** (see the warning above)
 - **IMAP_HOST**: Your IMAP Host e.g. for *GMAIL* is imap.gmail.com
+- **NODE_EXTRA_CA_CERTS** (optional): Path to a PEM CA bundle for a private IMAP server. With Docker, mount the bundle and use its path inside the container.
 - **IMAP_PORT**: Your IMAP port connection is usually on port 993
 - **IMAP_TRASH_FOLDER** *(optional)*: Where processed emails are moved. Leave empty to auto-detect — that currently covers Gmail and root-level names (`Trash`, `Lixeira`, `Papelera`, `Corbeille`). On Dovecot/Yahoo set it explicitly, e.g. `INBOX.Trash`.
 

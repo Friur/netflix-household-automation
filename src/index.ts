@@ -1,10 +1,11 @@
 import Imap from 'imap';
 import { simpleParser, type ParsedMail } from 'mailparser';
+import { isIP } from 'node:net';
 import type { Readable } from 'node:stream';
 
 import { MailboxError } from './errors.js';
 import { logger, describeCause } from './logger.js';
-import playwrightAutomation, { closeBrowser } from './playwrightAutomation.js';
+import playwrightAutomation, { closeBrowser, parseConfirmationUrl } from './playwrightAutomation.js';
 
 // --- Configuração -----------------------------------------------------------
 
@@ -32,6 +33,7 @@ const STABLE_CONNECTION_MS = 60_000;
 const SHUTDOWN_TIMEOUT_MS = 5_000;
 /** Prazo máximo para um ciclo de busca+download de e-mails terminar. */
 const FETCH_TIMEOUT_MS = 120_000;
+const IMAP_COMMAND_TIMEOUT_MS = 30_000;
 
 /** Lê uma variável de lista separada por `|`, aceitando o nome no plural
  *  (preferido) ou no singular, que é o que a documentação antiga usava. */
@@ -46,13 +48,14 @@ function readList(...names: string[]): string[] {
 }
 
 function createImapInstance(): Imap {
+  const host = process.env.IMAP_HOST ?? '';
   return new Imap({
     user: process.env.IMAP_USER ?? '',
     password: process.env.IMAP_PASSWORD ?? '',
-    host: process.env.IMAP_HOST ?? '',
+    host,
     port: Number(process.env.IMAP_PORT) || 993,
     tls: true,
-    tlsOptions: { rejectUnauthorized: false },
+    tlsOptions: { rejectUnauthorized: true, servername: isIP(host) ? undefined : host },
     // Prazo para ESTABELECER a conexão (não é timer de reconexão). Precisa ser
     // curto para que um handshake travado falhe rápido e caia no backoff.
     connTimeout: 30_000,
@@ -66,12 +69,13 @@ function createImapInstance(): Imap {
 
 // --- Estado -----------------------------------------------------------------
 
-type QueueItem = { uid: number; mail: ParsedMail };
+type MailSession = { client: Imap; disconnected: AbortController; trashFolder?: string };
+type QueueItem = { uid: number; mail: ParsedMail; session: MailSession };
 /** O que aconteceu com um e-mail. Governa o log — nunca a deleção. */
 type Outcome = 'processado' | 'ignorado' | 'falhou' | 'simulado';
 
 // Recriada a cada reconexão: uma conexão node-imap encerrada não é reutilizável.
-let imap!: Imap;
+let session: MailSession | undefined;
 
 let isSearching = false;
 let searchAgainWhenDone = false;
@@ -86,61 +90,77 @@ let connectionGeneration = 0;
 let reconnectAttempts = 0;
 let isShuttingDown = false;
 
-let cachedTrashFolder: string | null = null;
-
-// --- Lixeira ----------------------------------------------------------------
-
-function findTrashFolder(): Promise<string> {
-  if (cachedTrashFolder) return Promise.resolve(cachedTrashFolder);
-
-  const configured = process.env.IMAP_TRASH_FOLDER;
-  if (configured) {
-    cachedTrashFolder = configured;
-    return Promise.resolve(configured);
-  }
-
+function imapCommand<T>(
+  current: MailSession,
+  operation: string,
+  run: (callback: (err: Error | null, result: T) => void) => void,
+): Promise<T> {
+  const signal = current.disconnected.signal;
   return new Promise((resolve, reject) => {
-    imap.getBoxes((err, boxes) => {
-      if (err) return reject(new MailboxError('Não foi possível listar as pastas', { cause: err }));
+    signal.throwIfAborted();
 
-      const candidates = ['Trash', 'Lixeira', 'Papelera', 'Corbeille'];
+    function cleanup() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onDisconnect);
+    }
 
-      for (const gmailKey of ['[Gmail]', '[Google Mail]']) {
-        const children = boxes[gmailKey]?.children;
-        if (!children) continue;
-        for (const name of candidates) {
-          if (children[name]) {
-            cachedTrashFolder = `${gmailKey}/${name}`;
-            logger.info(`Pasta da lixeira encontrada: ${cachedTrashFolder}`);
-            return resolve(cachedTrashFolder);
-          }
-        }
-      }
+    function onDisconnect() {
+      cleanup();
+      reject(signal.reason);
+    }
 
-      for (const name of candidates) {
-        if (boxes[name]) {
-          cachedTrashFolder = name;
-          logger.info(`Pasta da lixeira encontrada: ${cachedTrashFolder}`);
-          return resolve(cachedTrashFolder);
-        }
-      }
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new MailboxError(`Tempo limite da operação IMAP: ${operation}`));
+      current.client.destroy();
+    }, IMAP_COMMAND_TIMEOUT_MS);
 
-      reject(new MailboxError('Pasta da lixeira não encontrada; defina IMAP_TRASH_FOLDER no .env'));
-    });
+    signal.addEventListener('abort', onDisconnect, { once: true });
+    try {
+      run((err, result) => {
+        cleanup();
+        if (err) reject(new MailboxError(operation, { cause: err }));
+        else resolve(result);
+      });
+    } catch (cause) {
+      cleanup();
+      reject(new MailboxError(operation, { cause }));
+    }
   });
 }
 
-function moveToTrash(uid: number): Promise<void> {
-  return findTrashFolder().then(
-    (folder) =>
-      new Promise<void>((resolve, reject) => {
-        imap.move(uid, folder, (err) => {
-          if (err) return reject(new MailboxError(`Falha ao mover o UID ${uid}`, { cause: err }));
-          logger.info(`E-mail UID ${uid} movido para ${folder}`);
-          resolve();
-        });
-      }),
-  );
+async function findTrashFolder(current: MailSession): Promise<string> {
+  const configured = process.env.IMAP_TRASH_FOLDER;
+  if (configured) return configured;
+  if (current.trashFolder) return current.trashFolder;
+
+  const boxes = await imapCommand<Imap.MailBoxes>(current, 'Não foi possível listar as pastas', (done) => {
+    current.client.getBoxes(done);
+  });
+  const candidates = ['Trash', 'Lixeira', 'Papelera', 'Corbeille'];
+  for (const gmailKey of ['[Gmail]', '[Google Mail]']) {
+    const parent = boxes[gmailKey];
+    const name = candidates.find((candidate) => parent?.children?.[candidate]);
+    if (parent && name) {
+      current.trashFolder = `${gmailKey}${parent.delimiter}${name}`;
+      return current.trashFolder;
+    }
+  }
+
+  const name = candidates.find((candidate) => boxes[candidate]);
+  if (name) {
+    current.trashFolder = name;
+    return name;
+  }
+  throw new MailboxError('Pasta da lixeira não encontrada; defina IMAP_TRASH_FOLDER no .env');
+}
+
+async function moveToTrash({ uid, session: current }: QueueItem): Promise<void> {
+  const folder = await findTrashFolder(current);
+  await imapCommand<void>(current, `Falha ao mover o UID ${uid}`, (done) => {
+    current.client.move(uid, folder, (err) => done(err, undefined));
+  });
+  logger.info(`E-mail UID ${uid} movido para ${folder}`);
 }
 
 // Fonte da regex de URL, sem flag `g`: criar um novo RegExp por chamada é a
@@ -175,22 +195,19 @@ async function processEmail({ mail }: QueueItem, targetSubjects: string[]): Prom
   const body = `${mail.text ?? ''}\n${mail.html || ''}`;
   const urlRe = new RegExp(URL_PATTERN.source, 'gi');
   // Percorre o iterador diretamente, sem alocar um array intermediário de links.
-  let target: string | undefined;
-  for (const [m] of body.matchAll(urlRe)) {
-    if (m.includes('update-primary-location')) {
-      target = m;
-      break;
-    }
+  let target: URL | undefined;
+  for (const [match] of body.matchAll(urlRe)) {
+    target = parseConfirmationUrl(match.replace(/&amp;/g, '&'));
+    if (target) break;
   }
 
   if (!target) {
-    logger.warn('Nenhum link de update-primary-location encontrado no e-mail');
+    logger.warn('Nenhum link válido de update-primary-location encontrado no e-mail');
     return 'ignorado';
   }
 
   try {
-    // Links extraídos do HTML podem vir com entidades codificadas (ex.: &amp;).
-    const url = new URL(target.replace(/&amp;/g, '&')).toString();
+    const url = target.href;
     logger.info(`Link da Netflix encontrado: ${url}`);
 
     if (DRY_RUN) {
@@ -249,7 +266,7 @@ async function drainQueue(targetSubjects: string[]): Promise<void> {
       // falha. É intencional, para a caixa não encher; a Netflix reenvia o link
       // quando é preciso. O `outcome` acima governa só o que é registrado.
       try {
-        await moveToTrash(item.uid);
+        await moveToTrash(item);
       } catch (cause) {
         logger.error(`Não foi possível mover o e-mail UID ${item.uid} para a lixeira`, cause);
       }
@@ -271,9 +288,16 @@ function buildSearchCriteria(addresses: string[]): unknown[] {
   return ['UNSEEN', criteria];
 }
 
-function fetchAndParse(uids: number[]): Promise<void> {
-  return new Promise((resolve) => {
+function fetchAndParse(current: MailSession, uids: number[]): Promise<void> {
+  return new Promise((resolve, reject) => {
     let settled = false;
+    const signal = current.disconnected.signal;
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const onDisconnect = () => finish();
+    signal.addEventListener('abort', onDisconnect, { once: true });
 
     // Sem este guarda, um servidor que para no meio da entrega (ou devolve
     // menos atributos do que o node-imap pediu, caso em que a mensagem nunca
@@ -281,12 +305,14 @@ function fetchAndParse(uids: number[]): Promise<void> {
     // isSearching travado em true, parando o listener em silêncio.
     const guard = setTimeout(() => {
       finish(`A busca de ${uids.length} e-mail(s) não terminou em ${FETCH_TIMEOUT_MS / 1_000}s; ciclo abortado`);
+      current.client.destroy();
     }, FETCH_TIMEOUT_MS);
 
     function finish(errorMessage?: string) {
       if (settled) return;
       settled = true;
       clearTimeout(guard);
+      signal.removeEventListener('abort', onDisconnect);
       if (errorMessage) logger.error(errorMessage);
       resolve();
     }
@@ -294,7 +320,14 @@ function fetchAndParse(uids: number[]): Promise<void> {
     const pending: Promise<void>[] = [];
     // Em simulação não marcamos como lido: o e-mail precisa continuar UNSEEN
     // para a rodada real encontrá-lo depois.
-    const fetcher = imap.fetch(uids, { bodies: '', markSeen: !DRY_RUN });
+    let fetcher: Imap.ImapFetch;
+    try {
+      fetcher = current.client.fetch(uids, { bodies: '', markSeen: !DRY_RUN });
+    } catch (cause) {
+      reject(cause);
+      finish();
+      return;
+    }
 
     fetcher.on('message', (msg) => {
       let uid: number | undefined;
@@ -322,7 +355,7 @@ function fetchAndParse(uids: number[]): Promise<void> {
                   logger.warn(`Mensagem sem UID ("${mail.subject ?? 'sem assunto'}"); descartada`);
                   return;
                 }
-                enqueue({ uid, mail });
+                if (!settled) enqueue({ uid, mail, session: current });
               } catch (cause) {
                 logger.error('Falha ao interpretar o e-mail', cause);
               } finally {
@@ -336,6 +369,7 @@ function fetchAndParse(uids: number[]): Promise<void> {
 
     fetcher.once('error', (cause) => {
       logger.error('Erro ao buscar os e-mails', cause);
+      finish();
     });
 
     fetcher.once('end', () => {
@@ -344,7 +378,8 @@ function fetchAndParse(uids: number[]): Promise<void> {
   });
 }
 
-async function handleEmails(): Promise<void> {
+async function handleEmails(current: MailSession): Promise<void> {
+  if (current.disconnected.signal.aborted) return;
   if (isSearching) {
     searchAgainWhenDone = true;
     return;
@@ -364,27 +399,24 @@ async function handleEmails(): Promise<void> {
 
   isSearching = true;
   try {
-    const uids = await new Promise<number[]>((resolve, reject) => {
-      imap.search(buildSearchCriteria(targetAddresses), (err, results) => {
-        if (err) return reject(new MailboxError('Busca IMAP falhou', { cause: err }));
-        resolve(results ?? []);
-      });
+    const uids = await imapCommand<number[]>(current, 'Busca IMAP falhou', (done) => {
+      current.client.search(buildSearchCriteria(targetAddresses), (err, results) => done(err, results ?? []));
     });
 
     if (uids.length > 0) {
-      await fetchAndParse(uids);
+      await fetchAndParse(current, uids);
     }
   } catch (cause) {
     logger.error('Falha ao consultar a caixa de entrada', cause);
   } finally {
-    isSearching = false;
+    if (!current.disconnected.signal.aborted) isSearching = false;
   }
 
   await drainQueue(targetSubjects);
 
-  if (searchAgainWhenDone) {
+  if (!current.disconnected.signal.aborted && searchAgainWhenDone) {
     searchAgainWhenDone = false;
-    await handleEmails();
+    await handleEmails(current);
   }
 }
 
@@ -402,13 +434,9 @@ function teardownConnection() {
     clearTimeout(stabilityTimer);
     stabilityTimer = null;
   }
-  // O callback de imap.search() nunca volta numa conexão morta; sem isto o
-  // guard de concorrência ficaria travado em true para sempre.
+  session?.disconnected.abort(new MailboxError('Conexão IMAP encerrada'));
   isSearching = false;
   searchAgainWhenDone = false;
-  // Invalida o cache da lixeira: numa reconexão (possivelmente para outro
-  // servidor ou após mudança de configuração), o caminho anterior pode ser inválido.
-  cachedTrashFolder = null;
 }
 
 function scheduleReconnect(reason: string) {
@@ -445,9 +473,11 @@ function connectImap() {
   const generation = ++connectionGeneration;
   // Handlers de conexões antigas se auto-silenciam: sem isto, o `close` de uma
   // conexão morta agendaria reconexão em cima de uma conexão nova e saudável.
-  const isStale = () => generation !== connectionGeneration;
+  const isStale = () => generation !== connectionGeneration || current.disconnected.signal.aborted;
 
-  imap = createImapInstance();
+  const imap = createImapInstance();
+  const current: MailSession = { client: imap, disconnected: new AbortController() };
+  session = current;
 
   const onDisconnect = (reason: string) => {
     if (isStale()) return;
@@ -483,16 +513,16 @@ function connectImap() {
       }, STABLE_CONNECTION_MS);
 
       imap.on('mail', () => {
-        void handleEmails();
+        void handleEmails(current);
       });
 
       pollingInterval = setInterval(() => {
-        void handleEmails();
+        void handleEmails(current);
       }, POLLING_SECONDS * 1_000);
 
       // Varre uma vez de imediato: podem ter chegado e-mails enquanto
       // estávamos desconectados.
-      void handleEmails();
+      void handleEmails(current);
     });
   });
 
@@ -533,7 +563,7 @@ async function shutdown(signal: string): Promise<void> {
 
   connectionGeneration += 1; // silencia os handlers da conexão atual
   try {
-    imap?.end();
+    session?.client.end();
   } catch {
     // encerrando de qualquer forma
   }
