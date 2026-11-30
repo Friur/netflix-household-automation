@@ -9,9 +9,10 @@ import playwrightAutomation, { closeBrowser } from './playwrightAutomation.js';
 // --- Configuração -----------------------------------------------------------
 
 /** Rede de segurança para o caso do IDLE não entregar o push. O IDLE é o
- *  mecanismo primário; o polling só cobre falhas do push e precisa ser curto
- *  o bastante para não deixar a detecção passar de alguns segundos. */
-const POLLING_SECONDS = Number(process.env.POLLING_INTERVAL_SECONDS) || 5;
+ *  mecanismo primário; o polling só cobre falhas do push. */
+const POLLING_SECONDS = Number(process.env.POLLING_INTERVAL_SECONDS) || 60;
+/** Pasta IMAP monitorada. */
+const IMAP_MAILBOX = process.env.IMAP_MAILBOX?.trim() || 'INBOX';
 /** Teto da fila. Se o Playwright travar, o polling continua empilhando. */
 const MAX_QUEUE_SIZE = Number(process.env.MAX_QUEUE_SIZE) || 50;
 
@@ -457,21 +458,21 @@ function connectImap() {
   imap.once('ready', () => {
     if (isStale()) return;
 
-    imap.openBox('INBOX', false, (err) => {
+    imap.openBox(IMAP_MAILBOX, false, (err) => {
       if (isStale()) return;
 
       if (err) {
-        logger.error('Erro ao abrir a INBOX', err);
+        logger.error(`Erro ao abrir a pasta ${IMAP_MAILBOX}`, err);
         try {
           imap.end();
         } catch {
           // a conexão já pode estar caindo; o agendamento abaixo cobre o caso
         }
-        onDisconnect('Falha ao abrir a INBOX');
+        onDisconnect(`Falha ao abrir a pasta ${IMAP_MAILBOX}`);
         return;
       }
 
-      logger.info('Conexão IMAP pronta, escutando e-mails na INBOX');
+      logger.info(`Conexão IMAP pronta, escutando e-mails em ${IMAP_MAILBOX}`);
 
       // O orçamento de reconexão só zera depois que a conexão provar que se
       // mantém de pé — senão um servidor que aceita e derruba em seguida nunca
@@ -543,7 +544,38 @@ async function shutdown(signal: string): Promise<void> {
 
 // --- Início -----------------------------------------------------------------
 
+function isConfigured(value: string | undefined): boolean {
+  const trimmed = value?.trim();
+  return Boolean(trimmed && trimmed !== 'changeme');
+}
+
+function validateEnv(): void {
+  const invalid: string[] = [];
+
+  for (const name of ['IMAP_USER', 'IMAP_PASSWORD', 'IMAP_HOST']) {
+    if (!isConfigured(process.env[name])) invalid.push(name);
+  }
+
+  const addresses = readList('TARGET_EMAIL_ADDRESSES', 'TARGET_EMAIL_ADDRESS');
+  if (addresses.length === 0 || addresses.every((item) => item === 'changeme')) {
+    invalid.push('TARGET_EMAIL_ADDRESSES');
+  }
+
+  const subjects = readList('TARGET_EMAIL_SUBJECTS', 'TARGET_EMAIL_SUBJECT');
+  if (subjects.length === 0 || subjects.every((item) => item === 'changeme')) {
+    invalid.push('TARGET_EMAIL_SUBJECTS');
+  }
+
+  if (invalid.length > 0) {
+    logger.error(
+      `Variáveis obrigatórias ausentes ou com valor "changeme" no .env: ${invalid.join(', ')}`,
+    );
+    process.exit(1);
+  }
+}
+
 (function main() {
+  validateEnv();
   logger.info('Iniciando o listener IMAP da automação Netflix');
   logger.info(`Polling de reserva a cada ${POLLING_SECONDS}s (o IDLE é o mecanismo primário)`);
   if (DRY_RUN) {
