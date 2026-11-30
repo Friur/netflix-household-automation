@@ -100,7 +100,7 @@ precedence.
   `BODY.PEEK[]`), so the same email is still there for the real run.
 
 ### Tuning *(all optional — the defaults suit most setups)*
-- **POLLING_INTERVAL_SECONDS** *(default 60)*: Fallback sweep. IMAP IDLE already pushes new mail in real time, so this is only a safety net. Low values burn server quota without improving latency — Gmail rate-limits IMAP commands.
+- **POLLING_INTERVAL_SECONDS** *(default 5)*: Fallback sweep. IMAP IDLE already pushes new mail in real time, so this is only a safety net. The default is intentionally short so a missed push does not leave you waiting a full minute.
 - **MAX_RECONNECT_ATTEMPTS** *(default 20)*: Consecutive reconnect failures tolerated before the process exits with code 1 and lets `restart: unless-stopped` take over. The delay between attempts grows from 1s up to a 5min ceiling.
 - **MAX_QUEUE_SIZE** *(default 50)*: Cap on emails waiting to be processed. When exceeded, the oldest is dropped with a warning.
 

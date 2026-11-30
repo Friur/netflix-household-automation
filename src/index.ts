@@ -9,8 +9,9 @@ import playwrightAutomation, { closeBrowser } from './playwrightAutomation.js';
 // --- Configuração -----------------------------------------------------------
 
 /** Rede de segurança para o caso do IDLE não entregar o push. O IDLE é o
- *  mecanismo primário; sondar de segundo em segundo só gasta cota do servidor. */
-const POLLING_SECONDS = Number(process.env.POLLING_INTERVAL_SECONDS) || 60;
+ *  mecanismo primário; o polling só cobre falhas do push e precisa ser curto
+ *  o bastante para não deixar a detecção passar de alguns segundos. */
+const POLLING_SECONDS = Number(process.env.POLLING_INTERVAL_SECONDS) || 5;
 /** Teto da fila. Se o Playwright travar, o polling continua empilhando. */
 const MAX_QUEUE_SIZE = Number(process.env.MAX_QUEUE_SIZE) || 50;
 
@@ -48,7 +49,7 @@ function createImapInstance(): Imap {
     user: process.env.IMAP_USER ?? '',
     password: process.env.IMAP_PASSWORD ?? '',
     host: process.env.IMAP_HOST ?? '',
-    port: Number(process.env.IMAP_PORT) ?? 993,
+    port: Number(process.env.IMAP_PORT) || 993,
     tls: true,
     tlsOptions: { rejectUnauthorized: false },
     // Prazo para ESTABELECER a conexão (não é timer de reconexão). Precisa ser
@@ -141,19 +142,24 @@ function moveToTrash(uid: number): Promise<void> {
   );
 }
 
+// Fonte da regex de URL, sem flag `g`: criar um novo RegExp por chamada é a
+// única forma segura de usar matchAll sem risco de lastIndex vazando entre
+// execuções (regex com `g` compartilhada é stateful e frágil em código async).
+const URL_PATTERN = /https?:\/\/[^\s<>"'[\]()]+/;
+
 // --- Processamento ----------------------------------------------------------
 
-async function processEmail({ mail }: QueueItem): Promise<Outcome> {
-  const targetSubjects = readList('TARGET_EMAIL_SUBJECTS', 'TARGET_EMAIL_SUBJECT');
+async function processEmail({ mail }: QueueItem, targetSubjects: string[]): Promise<Outcome> {
   const subject = mail.subject?.trim() ?? '';
   const sender = mail.from?.text ?? 'remetente desconhecido';
 
   // Comparação nos dois sentidos, como no comportamento original.
-  const matchesSubject = targetSubjects.some(
-    (target) =>
-      subject.toLowerCase().includes(target.toLowerCase()) ||
-      target.toLowerCase().includes(subject.toLowerCase()),
-  );
+  // Pré-computa o lowercase do subject para evitar recalcular a cada iteração.
+  const subjectLower = subject.toLowerCase();
+  const matchesSubject = targetSubjects.some((t) => {
+    const tl = t.toLowerCase();
+    return subjectLower.includes(tl) || tl.includes(subjectLower);
+  });
 
   if (!matchesSubject) {
     logger.info(`Assunto fora do filtro, nada a fazer: "${subject}" (de ${sender})`);
@@ -163,9 +169,18 @@ async function processEmail({ mail }: QueueItem): Promise<Outcome> {
   logger.info(`Processando e-mail de ${sender}: "${subject}"`);
 
   // O link pode estar na parte de texto ou na de HTML, dependendo do provedor.
+  // Novo RegExp a cada chamada: regex com flag `g` é stateful; compartilhá-la
+  // entre chamadas assíncronas faria o lastIndex vazar entre execuções.
   const body = `${mail.text ?? ''}\n${mail.html || ''}`;
-  const links = body.match(/https?:\/\/[^\s<>"'\])]+/gi) ?? [];
-  const target = links.find((link) => link.includes('update-primary-location'));
+  const urlRe = new RegExp(URL_PATTERN.source, 'gi');
+  // Percorre o iterador diretamente, sem alocar um array intermediário de links.
+  let target: string | undefined;
+  for (const [m] of body.matchAll(urlRe)) {
+    if (m.includes('update-primary-location')) {
+      target = m;
+      break;
+    }
+  }
 
   if (!target) {
     logger.warn('Nenhum link de update-primary-location encontrado no e-mail');
@@ -200,7 +215,7 @@ function enqueue(item: QueueItem) {
   logger.info(`E-mail UID ${item.uid} na fila (${queue.length} aguardando)`);
 }
 
-async function drainQueue(): Promise<void> {
+async function drainQueue(targetSubjects: string[]): Promise<void> {
   if (isDrainingQueue || queue.length === 0) return;
   isDrainingQueue = true;
 
@@ -210,7 +225,7 @@ async function drainQueue(): Promise<void> {
 
       let outcome: Outcome;
       try {
-        outcome = await processEmail(item);
+        outcome = await processEmail(item, targetSubjects);
       } catch (cause) {
         outcome = 'falhou';
         logger.error(`Erro inesperado no e-mail UID ${item.uid}`, cause);
@@ -248,10 +263,9 @@ async function drainQueue(): Promise<void> {
 function buildSearchCriteria(addresses: string[]): unknown[] {
   if (addresses.length === 0) return ['UNSEEN'];
 
-  let criteria: unknown = ['HEADER', 'FROM', addresses[0]];
-  for (let i = 1; i < addresses.length; i += 1) {
-    criteria = ['OR', criteria, ['HEADER', 'FROM', addresses[i]]];
-  }
+  const criteria = addresses
+    .map((addr): unknown => ['HEADER', 'FROM', addr])
+    .reduce((acc, cur) => ['OR', acc, cur]);
   return ['UNSEEN', criteria];
 }
 
@@ -364,7 +378,7 @@ async function handleEmails(): Promise<void> {
     isSearching = false;
   }
 
-  await drainQueue();
+  await drainQueue(targetSubjects);
 
   if (searchAgainWhenDone) {
     searchAgainWhenDone = false;
@@ -390,6 +404,9 @@ function teardownConnection() {
   // guard de concorrência ficaria travado em true para sempre.
   isSearching = false;
   searchAgainWhenDone = false;
+  // Invalida o cache da lixeira: numa reconexão (possivelmente para outro
+  // servidor ou após mudança de configuração), o caminho anterior pode ser inválido.
+  cachedTrashFolder = null;
 }
 
 function scheduleReconnect(reason: string) {

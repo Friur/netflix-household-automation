@@ -1,7 +1,11 @@
 # A imagem da Playwright já traz o Chromium e todas as bibliotecas de sistema
 # que ele precisa. A versão TEM que casar com a do pacote `playwright` no
 # package.json, senão o navegador instalado não corresponde ao driver.
-ARG PLAYWRIGHT_VERSION=v1.51.1-jammy
+#
+# NOTA: a partir de v1.49 as imagens oficiais são multi-arch (amd64 + arm64),
+# então funcionam tanto no GCP (x86) quanto no Oracle Cloud (ARM Ampere).
+# A tag `-noble` (Ubuntu 24.04) é a base recomendada; `-jammy` foi descontinuada.
+ARG PLAYWRIGHT_VERSION=v1.51.1-noble
 
 # --- Estágio 1: compilação ---------------------------------------------------
 FROM mcr.microsoft.com/playwright:${PLAYWRIGHT_VERSION} AS builder
@@ -33,4 +37,5 @@ COPY --from=builder /build/dist ./dist
 RUN mkdir -p tmp && chown -R pwuser:pwuser /app
 USER pwuser
 
+# --init no compose garante recolhimento de processos zumbi do Chromium.
 CMD ["node", "dist/index.js"]

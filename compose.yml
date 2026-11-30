@@ -3,6 +3,8 @@ services:
     container_name: imap-netflix-household-automation
     build:
       context: .
+    # --init garante um processo PID 1 que recolhe zumbis do Chromium.
+    init: true
     # Recomendado pela Playwright: o Chromium precisa de /dev/shm grande para
     # não travar em páginas pesadas.
     ipc: host
@@ -14,7 +16,6 @@ services:
       - storage-state:/app/tmp
     env_file:
       - .env
-    stdin_open: true
     # Sem isto o driver json-file cresce sem limite e, num host que fica meses
     # de pé (VM 24/7), acaba enchendo o disco.
     logging:
@@ -22,6 +23,15 @@ services:
       options:
         max-size: "10m"
         max-file: "5"
+    # Verifica se o processo ainda está de pé. Com network_mode: host não há
+    # porta HTTP para sondar, então usamos o próprio processo Node como sinal
+    # de vida: se o PID 1 existir, o container está acordado.
+    healthcheck:
+      test: ["CMD", "pgrep", "-x", "node"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
 volumes:
   storage-state:

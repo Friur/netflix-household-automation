@@ -20,11 +20,13 @@ const timestamp = new Intl.DateTimeFormat('pt-BR', {
   timeZone: process.env.TZ || 'America/Sao_Paulo',
 });
 
-/** Extrai uma mensagem legível de qualquer coisa que tenha sido lançada. */
-export function describeCause(cause: unknown): string {
+/** Extrai uma mensagem legível de qualquer coisa que tenha sido lançada,
+ *  percorrendo a cadeia de `.cause` recursivamente (ex.: erro A → causa B → causa C). */
+export function describeCause(cause: unknown, depth = 0): string {
   if (cause instanceof Error) {
-    const root = cause.cause;
-    const suffix = root instanceof Error ? ` (causa: ${root.message})` : '';
+    const suffix = cause.cause !== undefined && depth < 5
+      ? ` (causa: ${describeCause(cause.cause, depth + 1)})`
+      : '';
     return `${cause.message}${suffix}`;
   }
   return String(cause);

@@ -1,4 +1,4 @@
-import fs from 'node:fs';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { chromium, type Browser, type Page } from 'playwright';
 
@@ -73,7 +73,7 @@ async function clickUntilConfirmed(page: Page): Promise<void> {
       return;
     } catch (cause) {
       lastCause = cause;
-      const delay = RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)];
+      const delay = RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)] ?? 2_000;
       attempt += 1;
       await page.waitForTimeout(delay);
     }
@@ -92,8 +92,13 @@ export default async function playwrightAutomation(url: string): Promise<void> {
   }
 
   const browser = await getBrowser();
+  // Verifica a existência do storageState de forma não-bloqueante (async).
+  const storageStateExists = await fs
+    .access(STORAGE_STATE_PATH)
+    .then(() => true)
+    .catch(() => false);
   const context = await browser.newContext({
-    storageState: fs.existsSync(STORAGE_STATE_PATH) ? STORAGE_STATE_PATH : undefined,
+    storageState: storageStateExists ? STORAGE_STATE_PATH : undefined,
   });
 
   try {
